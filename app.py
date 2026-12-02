@@ -95,6 +95,29 @@ FACILITIES = {"F1": "Weekly market", "F2": "Woreda town market",
               "F3": "Primary school (1–6)", "F4": "Health post", "F5": "Health centre"}
 INCIDENTS = [f"E36_{i}" for i in range(1, 9)]
 
+# Filter (gate) questions for the data-quality tab: answering "No" (code 0) skips the
+# follow-up questions. A high share of "No" can mean an enumerator shortens interviews.
+GATE_LABELS = {
+    "B17": "B17 Livestock", "C01": "C01 Income sources", "C12": "C12 Transfer needs crossing",
+    "C14": "C14 Emergency aid", "C16": "C16 Savings", "C20": "C20 Borrowed",
+    "C24": "C24 Credit refused", "D01": "D01 Land rights", "D11": "D11 Crops grown",
+    "D34": "D34 Failed sale (river)", "D36": "D36 Farm-gate sale", "E36": "E36 Crossing incidents",
+    "E45": "E45 Crossing built/repaired", "E54": "E54 Change in crossing", "E59": "E59 Heard of bridge",
+    "F01": "F01 Illness/injury", "F08": "F08 Medical emergency", "F13": "F13 Birth in 24 months",
+    "H01": "H01 No food", "H03": "H03 Slept hungry", "H05": "H05 Day without food",
+    "I01": "I01 Months short of food", "J01": "J01 Shocks", "K06": "K06 Temporary crossing",
+    "K08": "K08 Heard of BUMC", "L01": "L01 Supplied labour", "M19": "M19 Attended meeting",
+}
+GATE_FAMILIES = {"C01": 20, "D11": 21, "J01": 21, "E36": 8}     # numbered items, e.g. C01_01 … C01_20
+GATES = []
+for _g in GATE_LABELS:
+    if _g in GATE_FAMILIES:
+        width = 1 if _g == "E36" else 2
+        GATES += [f"{_g}_{i:0{width}d}" for i in range(1, GATE_FAMILIES[_g] + 1)]
+    else:
+        GATES.append(_g)
+DK_CODE = "98"           # "Don't know" code in the Helvetas choice lists
+
 AGE_BANDS = {"a": "0–5", "b": "6–14", "c": "15–18", "d": "19–29", "e": "30–59", "f": "60–64", "g": "65+"}
 PROFILE_NUM = (["A03", "A08_sex", "A01_male", "A01_female", "A01_dep_ratio", "A_youth_present",
                 "A_female_headed", "A_elderly_headed", "n_girls_6_18", "n_boys_6_18", "A10_g", "A10_b"]
@@ -173,6 +196,25 @@ def prepare(raw, questions, choices):
 
     sub = pd.to_datetime(d["_submission_time"], errors="coerce")
     d["date"] = pd.to_datetime(d["today"], errors="coerce").fillna(sub).dt.date
+
+    # ---- data-quality fields (used only in the Data quality tab)
+    t0 = pd.to_datetime(d.get("start"), errors="coerce", utc=True)
+    t1 = pd.to_datetime(d.get("end"), errors="coerce", utc=True)
+    d["duration_min"] = (t1 - t0).dt.total_seconds() / 60
+    gates = [g for g in GATES if g in d.columns]
+    if gates:
+        g = d[gates].astype("string")
+        d["gate_answered"] = g.notna().sum(axis=1)
+        d["gate_skipped"] = (g == "0").sum(axis=1)
+    else:
+        d["gate_answered"] = 0
+        d["gate_skipped"] = 0
+    d["skip_rate"] = 100 * d["gate_skipped"] / d["gate_answered"].where(d["gate_answered"] > 0)
+    sel = [n for n, q in questions.items() if q["type"].startswith("select_one") and n in d.columns]
+    d["n_dont_know"] = (d[sel].astype("string") == DK_CODE).sum(axis=1) if sel else 0
+    qcols = [n for n in questions if n in d.columns and questions[n]["type"] not in
+             ("start", "end", "today", "deviceid", "calculate", "note", "begin_group", "end_group")]
+    d["n_answered"] = d[qcols].notna().sum(axis=1) if qcols else 0
     return d
 
 
@@ -339,7 +381,18 @@ k[2].metric("Progress", f"{100 * len(data[data['CONSENT'] == '1']) / target:.0f}
 k[3].metric("Sites visited", hh["Q007"].nunique())
 k[4].metric("Woredas covered", f"{hh['Q004'].nunique()} of {N_WOREDAS}")
 
-tab_names = ["Fieldwork progress", "Household profile"]
+# Data quality tab: hidden from everyone. The password box appears only when the
+# link ends with ?admin=1, and the tab opens only with the right DQ_PASSWORD.
+DQ_PASSWORD = st.secrets.get("DQ_PASSWORD", "")
+SHOW_DQ = False
+if st.query_params.get("admin") == "1":
+    st.sidebar.divider()
+    pw = st.sidebar.text_input("Admin password", type="password")
+    SHOW_DQ = bool(DQ_PASSWORD) and pw == DQ_PASSWORD
+    if pw and not SHOW_DQ:
+        st.sidebar.error("Wrong password")
+
+tab_names = ["Fieldwork progress"] + (["Data quality"] if SHOW_DQ else []) + ["Household profile"]
 if SHOW_INDICATORS:
     tab_names += ["Access & crossings", "Food security"]
 tab_names += ["Explore a question"]
@@ -446,6 +499,172 @@ with tabs["Fieldwork progress"]:
             fig.update_layout(map_style="carto-positron")
         fig.update_layout(margin=dict(l=0, r=0, t=50, b=0))
         st.plotly_chart(fig, width="stretch")
+
+# ---------------------------------------------------------------- data quality (admin only)
+if SHOW_DQ:
+  with tabs["Data quality"]:
+      SHORT = 45      # minutes: flag interviews shorter than this
+      dq = hh.copy()
+      dur = dq["duration_min"].where(dq["duration_min"].between(0, 24 * 60))
+      tot_a, tot_s = dq["gate_answered"].sum(), dq["gate_skipped"].sum()
+      all_skip = 100 * tot_s / tot_a if tot_a else None
+      k = st.columns(4)
+      k[0].metric("Skip answers", fmt(None if all_skip is None else round(all_skip, 1), "%"),
+                  help="Share of filter questions (B17, C16, D01, F01, H01, K08, C01/D11/J01 items …) "
+                       "answered 'No', which skips the follow-up questions")
+      k[1].metric("Don't know per interview", fmt(mean_of(dq["n_dont_know"])[0], ""),
+                  help="Average number of 'Don't know' (98) answers per interview")
+      k[2].metric(f"Under {SHORT} min", fmt(pct(dur < SHORT, dur.notna())[0], "%"))
+      k[3].metric("Missing GPS", fmt(pct(dq["Q026_lat"].isna(), pd.Series(True, index=dq.index))[0], "%"),
+                  help="Q026 is recorded only with the respondent's permission (Q026a)")
+
+      # ---- enumerator comparison
+      st.markdown("##### Enumerator comparison")
+      st.caption("Each enumerator against the team. ⚠ marks a value far from the team: skip answers 15 points "
+                 "above the team, 'don't know' twice the team rate, or questions answered / duration below 75% "
+                 "of the team median. A flag is a reason to check, not proof of a problem: some sites really "
+                 "have fewer livestock keepers or borrowers.")
+      team = {"skip": all_skip or 0, "dk": dq["n_dont_know"].mean(), "nq": dq["n_answered"].median(),
+              "dur": dur.median()}
+      by_e = dq.assign(dur=dur, nogps=dq["Q026_lat"].isna()).groupby("enum_name_lbl").agg(
+          Interviews=("dur", "size"), gs=("gate_skipped", "sum"), ga=("gate_answered", "sum"),
+          DK=("n_dont_know", "mean"), NQ=("n_answered", "median"), Minutes=("dur", "median"),
+          Short=("dur", lambda x: int((x < SHORT).sum())), NoGPS=("nogps", "sum")).reset_index()
+      by_e["Skip answers %"] = (100 * by_e["gs"] / by_e["ga"].where(by_e["ga"] > 0)).round(0)
+      by_e["Flags"] = ""
+      by_e.loc[by_e["Skip answers %"] > team["skip"] + 15, "Flags"] += "⚠ skips  "
+      if team["dk"] and team["dk"] > 0:
+          by_e.loc[by_e["DK"] > 2 * team["dk"], "Flags"] += "⚠ don't know  "
+      if pd.notna(team["nq"]):
+          by_e.loc[by_e["NQ"] < 0.75 * team["nq"], "Flags"] += "⚠ few questions  "
+      if pd.notna(team["dur"]):
+          by_e.loc[by_e["Minutes"] < 0.75 * team["dur"], "Flags"] += "⚠ fast  "
+      show = by_e.rename(columns={"enum_name_lbl": "Enumerator", "DK": "Don't know / interview",
+                                  "NQ": "Questions answered (median)", "Minutes": "Median minutes",
+                                  "Short": f"Under {SHORT} min", "NoGPS": "No GPS"})
+      show = show[["Enumerator", "Interviews", "Skip answers %", "Don't know / interview",
+                   "Questions answered (median)", "Median minutes", f"Under {SHORT} min", "No GPS", "Flags"]]
+      st.dataframe(show.sort_values("Skip answers %", ascending=False).round(1), hide_index=True,
+                   width="stretch",
+                   column_config={"Skip answers %": st.column_config.ProgressColumn(
+                       "Skip answers %", format="%d%%", min_value=0, max_value=100)})
+
+      # ---- ranking: 5 to follow up and 5 strongest (enumerators with 5+ interviews)
+      rk = by_e[by_e["Interviews"] >= 5].copy()
+      if len(rk) >= 4:
+          rk["nogps_pct"] = 100 * rk["NoGPS"] / rk["Interviews"]
+          parts = pd.DataFrame({"skip": rk["Skip answers %"], "dk": rk["DK"], "gps": rk["nogps_pct"],
+                                "few": -rk["NQ"]})
+          z = (parts - parts.mean()) / parts.std(ddof=0).replace(0, 1)
+          rk["risk"] = z.fillna(0).mean(axis=1)
+
+          def reason(r, good):
+              out = []
+              if good:
+                  if r["Skip answers %"] <= team["skip"] - 3: out.append("few skip answers")
+                  if r["DK"] <= team["dk"] * 0.5: out.append("few 'don't know'")
+                  if r["NoGPS"] == 0: out.append("GPS recorded")
+                  if r["NQ"] >= team["nq"]: out.append("complete interviews")
+                  return "; ".join(out) or "close to the team on every check"
+              if r["Skip answers %"] >= team["skip"] + 5: out.append(f"often answers 'No' ({r['Skip answers %']:.0f}% skip)")
+              if r["DK"] >= team["dk"] * 1.5: out.append(f"many 'don't know' ({r['DK']:.1f} per interview)")
+              if r["NoGPS"] > 0: out.append(f"GPS missing in {int(r['NoGPS'])}")
+              if r["NQ"] < team["nq"] * 0.92: out.append(f"fewer questions answered ({r['NQ']:.0f})")
+              return "; ".join(out) or "slightly below the team on several checks"
+
+          n = min(5, len(rk) // 2)
+          worst = rk.sort_values(["risk", "Interviews"], ascending=[False, False]).head(n)
+          best = rk.drop(worst.index).sort_values(["risk", "Interviews"], ascending=[True, False]).head(n)
+          c1, c2 = st.columns(2)
+          with c1:
+              st.markdown(f"##### {n} enumerators to follow up")
+              st.dataframe(pd.DataFrame({"Enumerator": worst["enum_name_lbl"], "Interviews": worst["Interviews"],
+                                         "Reason": [reason(r, False) for _, r in worst.iterrows()]}),
+                           hide_index=True, width="stretch")
+          with c2:
+              st.markdown(f"##### {n} best enumerators")
+              st.dataframe(pd.DataFrame({"Enumerator": best["enum_name_lbl"], "Interviews": best["Interviews"],
+                                         "Reason": [reason(r, True) for _, r in best.iterrows()]}),
+                           hide_index=True, width="stretch")
+          st.caption("Ranked on skip answers, 'don't know', missing GPS and questions answered, each compared "
+                     "with the team. Only enumerators with 5 or more interviews are ranked.")
+
+      # ---- charts
+      c1, c2 = st.columns(2)
+      with c1:
+          e = by_e.dropna(subset=["Skip answers %"]).sort_values("Skip answers %")
+          if len(e):
+              colors = [RED if v > team["skip"] + 15 else CHARCOAL for v in e["Skip answers %"]]
+              fig = go.Figure(go.Bar(x=e["Skip answers %"], y=e["enum_name_lbl"], orientation="h",
+                                     marker_color=colors, text=e["Skip answers %"].map(lambda v: f"{v:.0f}%"),
+                                     textposition="outside", cliponaxis=False,
+                                     hovertemplate="%{y}: %{x:.0f}%<extra></extra>"))
+              fig.add_vline(x=team["skip"], line_dash="dash", line_color=RED,
+                            annotation_text=f"Team {team['skip']:.0f}%", annotation_position="top")
+              fig.update_layout(title="Skip answers at filter questions, by enumerator",
+                                height=max(360, 28 * len(e) + 110), xaxis=dict(range=[0, 105], title=""),
+                                yaxis_title="")
+              st.plotly_chart(fig, width="stretch")
+      with c2:
+          if dur.notna().any():
+              fig = px.histogram(dur.clip(upper=240), nbins=24, title="Interview duration (minutes, capped at 240)",
+                                 color_discrete_sequence=[CHARCOAL])
+              fig.add_vline(x=SHORT, line_dash="dash", line_color=RED)
+              fig.update_layout(showlegend=False, xaxis_title="", yaxis_title="Interviews")
+              st.plotly_chart(fig, width="stretch")
+              st.caption("Duration runs from opening to finalising the form. Forms finalised later in the day "
+                         "look very long, so use this only to spot very short interviews.")
+
+      # ---- which filter questions each enumerator answers 'No'
+      rows = {}
+      for g_key, g_lab in GATE_LABELS.items():
+          cols = [c for c in GATES if c == g_key or c.startswith(g_key + "_")]
+          cols = [c for c in cols if c in dq.columns]
+          if not cols:
+              continue
+          sub_g = dq[cols].astype("string")
+          agg = pd.DataFrame({"e": dq["enum_name_lbl"], "a": sub_g.notna().sum(axis=1),
+                              "s": (sub_g == "0").sum(axis=1)}).groupby("e").sum()
+          if agg["a"].sum() > 0:
+              rows[g_lab] = (100 * agg["s"] / agg["a"].where(agg["a"] > 0)).round(0)
+      if rows:
+          hm = pd.DataFrame(rows).T
+          fig = go.Figure(go.Heatmap(z=hm.values, x=hm.columns, y=hm.index, zmin=0, zmax=100,
+                                     colorscale=[[0, "#FAF8F5"], [0.5, LIGHT_RED], [1, DARK_RED]],
+                                     text=hm.values, texttemplate="%{text:.0f}", showscale=False,
+                                     hovertemplate="%{x} · %{y}: %{z:.0f}% 'No'<extra></extra>",
+                                     xgap=2, ygap=2))
+          fig.update_layout(title="% 'No' per filter question and enumerator",
+                            height=max(420, 24 * len(hm) + 160), xaxis=dict(title="", tickangle=-40),
+                            yaxis=dict(title="", autorange="reversed"))
+          st.plotly_chart(fig, width="stretch")
+          st.caption("Compare each column with the others: an enumerator whose column is much darker than "
+                     "colleagues at the same sites is worth a call.")
+
+      # ---- refusals by bridge site
+      st.markdown("##### Refusals by bridge site")
+      ref = df.groupby("Q007_lbl").agg(Visited=("CONSENT", lambda s: int(s.notna().sum())),
+                                       Refused=("CONSENT", lambda s: int((s == "0").sum()))).reset_index()
+      ref["Refusal rate %"] = (100 * ref["Refused"] / ref["Visited"].where(ref["Visited"] > 0)).round(0)
+      st.dataframe(ref.rename(columns={"Q007_lbl": "Bridge site"}).sort_values("Refusal rate %", ascending=False),
+                   hide_index=True, width="stretch")
+
+      # ---- interviews to check
+      st.markdown("##### Interviews to check")
+      flags = dq.assign(dur=dur.round(0))
+      flags["Issue"] = ""
+      flags.loc[flags["dur"] < SHORT, "Issue"] += f"Under {SHORT} min; "
+      flags.loc[flags["Q026_lat"].isna(), "Issue"] += "No GPS; "
+      flags.loc[flags["A01_size"].fillna(0) == 0, "Issue"] += "Household size 0 or missing; "
+      flags.loc[flags["skip_rate"] >= 85, "Issue"] += "'No' at almost every filter; "
+      flags.loc[flags["n_dont_know"] >= 5, "Issue"] += "5+ 'don't know'; "
+      flags = flags[flags["Issue"] != ""]
+      cols = [c for c in ["_id", "date", "Q004_lbl", "Q007_lbl", "enum_name_lbl", "dur", "Issue"] if c in flags]
+      flags_out = flags[cols].rename(columns={"_id": "Kobo ID", "Q004_lbl": "Woreda", "Q007_lbl": "Bridge site",
+                                              "enum_name_lbl": "Enumerator", "dur": "Minutes"})
+      st.dataframe(flags_out, hide_index=True, width="stretch")
+      st.download_button("Download this list (CSV)", flags_out.to_csv(index=False).encode("utf-8-sig"),
+                         "helvetas_interviews_to_check.csv", "text/csv")
 
 # ---------------------------------------------------------------- household profile
 SEX = {1: "Male", 2: "Female"}
