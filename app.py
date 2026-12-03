@@ -411,6 +411,21 @@ with tabs["Fieldwork progress"]:
     prog["Progress"] = (100 * prog["Done"] / prog["Target"]).round(0)
     prog["Status"] = pd.cut(prog["Progress"], [-1, 0, 99.9, 10000],
                             labels=["Not started", "In progress", "Completed"]).astype(str)
+
+    # Replacement sites (Q007 = 96, name typed in Q007_other) have no target of their own,
+    # but their interviews still count for the woreda they were done in.
+    rep = data[(data["CONSENT"] == "1") & (data["Q007"] == "96")]
+    if len(rep):
+        rep = (rep.assign(name=rep["Q007_other"].fillna("?").astype(str).str.strip())
+               .groupby(["Q004", "name"]).size().reset_index(name="Done"))
+        rep_rows = pd.DataFrame({
+            "code": "96", "Target": pd.NA, "Done": rep["Done"].astype(int),
+            "Bridge site": "Other: " + rep["name"], "wcode": rep["Q004"].astype(str),
+            "Woreda": [wor_lbl.get(str(w), str(w)) for w in rep["Q004"]],
+            "Progress": pd.NA, "Status": "Replacement site"})
+        prog = pd.concat([prog, rep_rows], ignore_index=True)
+    prog["Target"] = pd.to_numeric(prog["Target"], errors="coerce").astype("Int64")
+    prog["Progress"] = pd.to_numeric(prog["Progress"], errors="coerce")
     total_done = int(prog["Done"].sum())
 
     # --- row 1: overall donut + woreda progress
@@ -458,7 +473,9 @@ with tabs["Fieldwork progress"]:
     c3, c4 = st.columns([3, 2], gap="large")
     with c3:
         st.markdown("##### Progress by bridge site")
-        show = st.segmented_control("Show", ["All", "Not started", "In progress", "Completed"],
+        opts = ["All", "Not started", "In progress", "Completed"] + \
+               (["Replacement site"] if (prog["Status"] == "Replacement site").any() else [])
+        show = st.segmented_control("Show", opts,
                                     default="All", key="site_status", label_visibility="collapsed")
         tbl = prog if show in (None, "All") else prog[prog["Status"] == show]
         st.dataframe(
