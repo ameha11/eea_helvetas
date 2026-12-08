@@ -91,6 +91,43 @@ SITE_WOREDA = {"11": "1", "12": "1", "21": "2", "22": "2", "31": "3", "32": "3",
                "261": "26", "271": "27", "281": "28"}
 N_WOREDAS = len(set(SITE_WOREDA.values()))
 
+# Approved replacements (Q004 / Q007 = 96 "replacement approved by Helvetas").
+# A replacement interview counts against the site it replaces, so progress shows
+# the work done. Same-woreda replacements are found from Q004 alone; a replacement
+# WOREDA typed in Q004_other is matched here: text in Q004_other -> woreda code.
+REPLACEMENT_WOREDAS = {
+    "seharti": "18",   # Seharti replaces Ganta Afeshum (Tigray)
+    "boyaw": "27",     # Boyawle/Boyawale typed as woreda: site Beki Holla, Dire Dawa
+}
+# Woreda shown with its replacement name in the progress chart
+WOREDA_RENAME = {"18": "Ganta Afeshum → Seharti"}
+
+# Interviews dropped after review (same list as sheet "drops" of
+# Data_Cleaning/04_corrections/Helvetas_HH_corrections.xlsx). Kobo _uuid.
+# Harawa round 1 (18-27 Nov, no GPS) - re-interviewed 27-29 Nov with GPS.
+DROPPED_UUIDS = {
+    "b13e42e4-1ca7-4942-8799-35c568e1dc50",
+    "5be10156-de1f-486f-9e66-a641906070ef",
+    "75078550-e74a-4f70-98ae-57cc53c8f913",
+    "275eef40-49e2-4b02-8f3b-67d04b4b37e7",
+    "74355ccc-a1b9-4322-a924-878f0959d410",
+    "76c746ad-fc0a-4923-8369-39aef5da2cb3",
+    "ba8ded36-cb4e-4971-8f11-685165cb065d",
+    "f75e61b9-5846-466b-be8c-b6b1e54811f9",
+    "427b906a-e69c-4243-9ab9-5134dcd2ea28",
+    "7908abae-4883-4373-a3c9-9eaacaf1a634",
+    "79e363ee-ed9c-4f60-a5a2-5094bf2b374d",
+    "e618cd15-5b31-46ef-b4e6-15c79adcf6dc",
+    "f0296b8b-0819-4f6d-9a14-a383917668dd",
+    "ccccb10e-63e9-400d-b46f-a2c7cc26f72c",
+    "1912a6e8-fa6e-40bb-9516-8edd1ac6ea6a",
+    "c58a7a5b-c0d2-4254-a619-8c280f93ca8a",
+    "b328f80d-19c1-41b4-b526-6423c1c96d2f",
+    "a83bb439-0a63-44f7-bf27-f1a78630fb60",
+    "2c61729c-d893-4ef3-8fdd-4795238adc9e",
+    "29c6ddd0-2796-4c71-8d46-805c5d86cc55",
+}
+
 FACILITIES = {"F1": "Weekly market", "F2": "Woreda town market",
               "F3": "Primary school (1–6)", "F4": "Health post", "F5": "Health centre"}
 INCIDENTS = [f"E36_{i}" for i in range(1, 9)]
@@ -126,7 +163,7 @@ NUMERIC_VARS = (["G_FCS", "G_HDDS", "H_HHS", "J_rCSI", "I_MAHFP", "J_LCS_cat",
                  "A01_size", "A_disability_hh", "Q026_lat", "Q026_lon"] + PROFILE_NUM
                 + [f"{q}_{f}" for f in FACILITIES for q in ("E06", "E08", "E13", "E08")]
                 + [f"E08_{f}_unreach" for f in FACILITIES])
-NEEDED = (list(BREAKDOWNS) + ["A04", "A05", "A06", "CONSENT", "Q007_other", "E59", "K01_09", "today"]
+NEEDED = (list(BREAKDOWNS) + ["A04", "A05", "A06", "CONSENT", "Q007_other", "Q004_other", "E59", "K01_09", "today"]
           + INCIDENTS + NUMERIC_VARS)
 
 
@@ -175,6 +212,8 @@ def prepare(raw, questions, choices):
     d = raw.copy()
     d.columns = [c.split("/")[-1] for c in d.columns]
     d = d.loc[:, ~d.columns.duplicated()]
+    if "_uuid" in d.columns:
+        d = d[~d["_uuid"].astype(str).isin(DROPPED_UUIDS)].copy()
     for c in NEEDED:
         if c not in d.columns:
             d[c] = pd.NA
@@ -196,6 +235,30 @@ def prepare(raw, questions, choices):
 
     sub = pd.to_datetime(d["_submission_time"], errors="coerce")
     d["date"] = pd.to_datetime(d["today"], errors="coerce").fillna(sub).dt.date
+
+    # ---- approved replacements -> site / woreda they replace (progress only)
+    d["wor_eff"] = d["Q004"]
+    wtxt = d["Q004_other"].fillna("").astype(str).str.lower()
+    for key, w in REPLACEMENT_WOREDAS.items():
+        d.loc[(d["Q004"] == "96") & wtxt.str.contains(key, regex=False), "wor_eff"] = w
+    d["site_eff"] = d["Q007"]
+    d["replacement"] = False
+    rep = d["Q007"] == "96"
+    ok = d["CONSENT"].astype(str) == "1"
+    for w, grp in d[rep].groupby("wor_eff"):
+        sites = [s for s, ww in SITE_WOREDA.items() if ww == w]
+        if not sites:
+            continue
+        done = d[~rep & ok & d["Q007"].isin(sites)].groupby("Q007").size()
+        room = {s: max(SITE_TARGETS[s] - int(done.get(s, 0)), 0) for s in sites}
+        for i in grp.assign(_t=sub[grp.index]).sort_values("_t").index:
+            s = next((x for x in sites if room[x] > 0), sites[0])
+            if ok[i]:
+                room[s] -= 1
+            d.loc[i, "site_eff"] = s
+            d.loc[i, "replacement"] = True
+    known = d["site_eff"].isin(list(SITE_WOREDA))
+    d.loc[known, "wor_eff"] = d.loc[known, "site_eff"].map(SITE_WOREDA)
 
     # ---- data-quality fields (used only in the Data quality tab)
     t0 = pd.to_datetime(d.get("start"), errors="coerce", utc=True)
@@ -378,8 +441,10 @@ k[0].metric("Households interviewed", f"{len(hh):,}")
 k[1].metric("Target", f"{target:,}")
 k[2].metric("Progress", f"{100 * len(data[data['CONSENT'] == '1']) / target:.0f}%",
             help="All households interviewed so far, ignoring filters")
-k[3].metric("Sites visited", hh["Q007"].nunique())
-k[4].metric("Woredas covered", f"{hh['Q004'].nunique()} of {N_WOREDAS}")
+k[3].metric("Sites visited", hh.loc[hh["site_eff"].isin(list(SITE_WOREDA)), "site_eff"].nunique())
+k[4].metric("Woredas covered",
+            f"{hh.loc[hh['wor_eff'].isin(list(SITE_WOREDA.values())), 'wor_eff'].nunique()} of {N_WOREDAS}",
+            help="Approved replacement woredas and sites count for the ones they replace")
 
 # Data quality tab: hidden from everyone. The password box appears only when the
 # link ends with ?admin=1, and the tab opens only with the right DQ_PASSWORD.
@@ -400,14 +465,18 @@ tabs = dict(zip(tab_names, st.tabs(tab_names)))
 
 # ---------------------------------------------------------------- fieldwork
 with tabs["Fieldwork progress"]:
-    done_by_site = data[data["CONSENT"] == "1"].groupby("Q007").size()
+    done_by_site = data[data["CONSENT"] == "1"].groupby("site_eff").size()
+    repl_by_site = data[(data["CONSENT"] == "1") & data["replacement"]].groupby("site_eff").size()
     site_lbl = choices.get("list_site", {})
     wor_lbl = choices.get("list_woreda", {})
     prog = pd.DataFrame({"code": list(SITE_TARGETS), "Target": list(SITE_TARGETS.values())})
     prog["Done"] = prog["code"].map(done_by_site).fillna(0).astype(int)
     prog["Bridge site"] = prog["code"].map(site_lbl).fillna(prog["code"])
+    prog["Repl"] = prog["code"].map(repl_by_site).fillna(0).astype(int)
+    prog.loc[prog["Repl"] > 0, "Bridge site"] = (prog["Bridge site"] + " (incl. "
+                                                 + prog["Repl"].astype(str) + " at replacement site)")
     prog["wcode"] = prog["code"].map(SITE_WOREDA)
-    prog["Woreda"] = [wor_lbl.get(w, w) for w in prog["wcode"]]
+    prog["Woreda"] = [WOREDA_RENAME.get(w, wor_lbl.get(w, w)) for w in prog["wcode"]]
     prog["Progress"] = (100 * prog["Done"] / prog["Target"]).round(0)
     prog["Status"] = pd.cut(prog["Progress"], [-1, 0, 99.9, 10000],
                             labels=["Not started", "In progress", "Completed"]).astype(str)
