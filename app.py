@@ -101,6 +101,8 @@ REPLACEMENT_WOREDAS = {
 }
 # Woreda shown with its replacement name in the progress chart
 WOREDA_RENAME = {"18": "Ganta Afeshum → Seharti"}
+# Bridge site shown with its replacement name
+SITE_RENAME = {"151": "Negele Wedesha → Bilate 2"}   # Wera
 
 # Interviews dropped after review (same list as sheet "drops" of
 # Data_Cleaning/04_corrections/Helvetas_HH_corrections.xlsx). Kobo _uuid.
@@ -126,6 +128,20 @@ DROPPED_UUIDS = {
     "a83bb439-0a63-44f7-bf27-f1a78630fb60",
     "2c61729c-d893-4ef3-8fdd-4795238adc9e",
     "29c6ddd0-2796-4c71-8d46-805c5d86cc55",
+    # Wera: Negele Wedesha (22-23 Nov) - site replaced by Bilate 2 (17 HH, 5-6 Dec)
+    "a9fefd77-a24c-479c-854f-0828fe77bcd1",
+    "26a9975a-6582-4d79-8ed3-d12b3584289d",
+    "a5cb3a63-aa74-40c7-a176-eb01c185fab6",
+    "c1300578-fcac-473f-b719-c771a10a05c7",
+    "1bef4901-b9d1-46fb-88fd-3257c2680341",
+    "dc395799-3fb2-49f5-bd1c-0f1c49fa3f07",
+    "1a9dcd4d-88ec-4d83-952a-17c4a4a914f2",
+    "176e387c-f4db-4218-99fe-a4fb7199e338",
+    "19ee4da5-e144-4a53-af8d-16b57e044814",
+    "0a562070-065a-44c1-a27a-c1543d11d3d0",
+    "d08abed2-6acd-48d1-bf10-7a9262175ce2",
+    "0f8b1b57-8ad6-4075-8dd7-4cbe5346a61b",
+    "cee3fd22-0768-497d-b170-97d7e9af4ba3",
 }
 
 FACILITIES = {"F1": "Weekly market", "F2": "Woreda town market",
@@ -472,6 +488,7 @@ with tabs["Fieldwork progress"]:
     prog = pd.DataFrame({"code": list(SITE_TARGETS), "Target": list(SITE_TARGETS.values())})
     prog["Done"] = prog["code"].map(done_by_site).fillna(0).astype(int)
     prog["Bridge site"] = prog["code"].map(site_lbl).fillna(prog["code"])
+    prog["Bridge site"] = prog["code"].map(SITE_RENAME).fillna(prog["Bridge site"])
     prog["Repl"] = prog["code"].map(repl_by_site).fillna(0).astype(int)
     prog.loc[prog["Repl"] > 0, "Bridge site"] = (prog["Bridge site"] + " (incl. "
                                                  + prog["Repl"].astype(str) + " at replacement site)")
